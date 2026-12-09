@@ -23,6 +23,7 @@ import (
 
 	"go.senan.xyz/gonic/db"
 	"go.senan.xyz/gonic/fileutil"
+	"go.senan.xyz/gonic/jukebox"
 	"go.senan.xyz/gonic/scanner"
 	"go.senan.xyz/gonic/scrobble"
 	"go.senan.xyz/gonic/server/ctrlsubsonic/params"
@@ -355,8 +356,6 @@ func (c *Controller) ServeGetRandomSongs(r *http.Request) *spec.Response {
 	return sub
 }
 
-var errUnknownPlaylistEntry = errors.New("unknown playlist entry")
-
 func (c *Controller) ServeJukebox(r *http.Request) *spec.Response { // nolint:gocyclo
 	if c.jukebox == nil {
 		return spec.NewError(0, "jukebox not enabled")
@@ -375,28 +374,42 @@ func (c *Controller) ServeJukebox(r *http.Request) *spec.Response { // nolint:go
 		}
 		return paths, nil
 	}
-	getSpecStatus := func() (*spec.JukeboxStatus, error) {
-		status, err := c.jukebox.GetStatus()
-		if err != nil {
-			return nil, fmt.Errorf("get status: %w", err)
-		}
+	toSpecStatus := func(status *jukebox.Status) *spec.JukeboxStatus {
 		return &spec.JukeboxStatus{
 			CurrentIndex: status.CurrentIndex,
 			Playing:      status.Playing,
 			Gain:         float64(status.GainPct) / 100.0,
 			Position:     status.Position,
-		}, nil
+		}
 	}
-	getSpecPlaylist := func() ([]*spec.TrackChild, error) {
-		var ret []*spec.TrackChild
-		playlist, err := c.jukebox.GetPlaylist()
+	getSpecStatus := func() (*spec.JukeboxStatus, error) {
+		status, err := c.jukebox.GetStatus()
 		if err != nil {
-			return nil, fmt.Errorf("get playlist: %w", err)
+			return nil, fmt.Errorf("get status: %w", err)
+		}
+		return toSpecStatus(status), nil
+	}
+	getSpecPlaylist := func(playlist []string) ([]*spec.TrackChild, error) {
+		var ret []*spec.TrackChild
+		unavailableEntry := func(path string) *spec.TrackChild {
+			// Keep the entry in the playlist listing, but mark it so clients
+			// can distinguish it from a resolved library item. A missing ID and
+			// the explicit "unavailable" flag make this unambiguous without
+			// making the rest of the queue unreadable.
+			return &spec.TrackChild{
+				Path:        path,
+				Title:       filepath.Base(path),
+				Suffix:      strings.TrimPrefix(filepath.Ext(path), "."),
+				Type:        spec.TypeMusic,
+				MediaType:   spec.MediaTypeSong,
+				Unavailable: true,
+			}
 		}
 		for _, path := range playlist {
 			id, err := specidpaths.Lookup(c.dbc, MusicPaths(c.musicPaths), c.podcastsPath, path)
 			if err != nil {
-				return nil, fmt.Errorf("fetch track: %w", err)
+				ret = append(ret, unavailableEntry(path))
+				continue
 			}
 			switch id.Type {
 			case specid.Track:
@@ -405,23 +418,26 @@ func (c *Controller) ServeJukebox(r *http.Request) *spec.Response { // nolint:go
 					Scopes(spec.LoadTrackByTags(user.ID)).
 					Where("id=?", id.Value).
 					Find(&track).Error; err != nil {
-					return nil, fmt.Errorf("load track: %w", err)
+					ret = append(ret, unavailableEntry(path))
+					continue
 				}
 				ret = append(ret, spec.NewTrackByTags(params.GetOr("c", ""), &track, track.Album))
 			case specid.InternetRadioStation:
 				var irs db.InternetRadioStation
 				if err := c.dbc.Where("id=?", id.Value).Find(&irs).Error; err != nil {
-					return nil, fmt.Errorf("load internet radio station: %w", err)
+					ret = append(ret, unavailableEntry(path))
+					continue
 				}
 				ret = append(ret, spec.NewTCInternetRadioStation(&irs))
 			case specid.PodcastEpisode:
 				var pe db.PodcastEpisode
 				if err := c.dbc.Preload("Podcast").Where("id=?", id.Value).Find(&pe).Error; err != nil {
-					return nil, fmt.Errorf("load podcast episode: %w", err)
+					ret = append(ret, unavailableEntry(path))
+					continue
 				}
 				ret = append(ret, spec.NewTCPodcastEpisode(&pe))
 			default:
-				return nil, fmt.Errorf("%q: %w", path, errUnknownPlaylistEntry)
+				ret = append(ret, unavailableEntry(path))
 			}
 		}
 		return ret, nil
@@ -476,17 +492,17 @@ func (c *Controller) ServeJukebox(r *http.Request) *spec.Response { // nolint:go
 			return spec.NewError(0, "error skipping: %v", err)
 		}
 	case "get":
-		specPlaylist, err := getSpecPlaylist()
+		paths, status, err := c.jukebox.GetPlaylistAndStatus()
+		if err != nil {
+			return spec.NewError(10, "error getting jukebox state: %v", err)
+		}
+		specPlaylist, err := getSpecPlaylist(paths)
 		if err != nil {
 			return spec.NewError(10, "error getting spec playlist: %v", err)
 		}
-		status, err := getSpecStatus()
-		if err != nil {
-			return spec.NewError(10, "error getting status: %v", err)
-		}
 		sub := spec.NewResponse()
 		sub.JukeboxPlaylist = &spec.JukeboxPlaylist{
-			JukeboxStatus: status,
+			JukeboxStatus: toSpecStatus(status),
 			List:          specPlaylist,
 		}
 		return sub

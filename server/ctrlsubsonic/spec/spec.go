@@ -276,6 +276,12 @@ type TrackChild struct {
 	MediaType   string      `xml:"mediaType,attr"             json:"mediaType"`
 	Year        int         `xml:"year,attr,omitempty"        json:"year,omitempty"`
 
+	// Unavailable marks a queue entry that is still present in the player but
+	// cannot currently be resolved to an item in the library. Keeping such an
+	// entry visible (rather than failing the whole queue listing) lets clients
+	// show the complete queue and identify the missing item.
+	Unavailable bool `xml:"unavailable,attr,omitempty" json:"unavailable,omitempty"`
+
 	MusicBrainzID string   `xml:"musicBrainzId,attr"        json:"musicBrainzId"`
 	ISRC          []string `xml:"isrc,attr"                 json:"isrc"`
 
