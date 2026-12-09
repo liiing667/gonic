@@ -33,13 +33,14 @@ var UserProfiles = map[string]Profile{
 	"opus_128":     Opus128,
 	"opus_128_rg":  Opus128RG,
 	"opus_192":     Opus192,
+	"wav":          WAV16le,
 }
 
 // DefaultProfiles is the default profile per codec, used when nothing more specific was configured
 var DefaultProfiles = map[CodecName]Profile{}
 
 func init() {
-	for _, p := range []Profile{MP3, Opus, FLAC} {
+	for _, p := range []Profile{MP3, Opus, FLAC, WAV16le} {
 		DefaultProfiles[p.Codec().Name] = p
 	}
 }
@@ -64,6 +65,11 @@ var (
 	FLAC = NewProfile(CodecFLAC, 0, `ffmpeg -v 0 -i {{ quote .File }} {{ opt "-ss" .Seek }} -map 0:a:0 -vn {{ opt "-ac" .Channels }} {{ opt "-ar" .SampleRate }} {{ if .BitDepth }} -sample_fmt {{ if le .BitDepth 16 }}s16{{ else }}s32{{ end }} {{ end }} -c:a flac -f flac -`)
 
 	PCM16le = NewProfile(CodecPCM, 0, `ffmpeg -v 0 -i {{ quote .File }} {{ opt "-ss" .Seek }} -c:a pcm_s16le -ac 2 -ar 48000 -f s16le -`)
+
+	// WAV16le is the lossless, container-correct counterpart of PCM16le. It
+	// follows the negotiated channel count, sample rate and bit depth instead
+	// of silently forcing 48kHz stereo like PCM16le does.
+	WAV16le = NewProfile(CodecPCM, 0, `ffmpeg -v 0 -i {{ quote .File }} {{ opt "-ss" .Seek }} -map 0:a:0 -vn {{ opt "-ac" .Channels }} {{ opt "-ar" .SampleRate }} -c:a pcm_s16le -f wav -`)
 )
 
 type CodecName string
@@ -85,7 +91,7 @@ var (
 	CodecMP3  = Codec{Name: "mp3", Container: "mp3", MIME: "audio/mpeg", Suffix: "mp3", MaxChannels: 2, SampleRates: []int{8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}}
 	CodecOpus = Codec{Name: "opus", Container: "ogg", MIME: "audio/ogg", Suffix: "opus", MaxChannels: 8, SampleRates: []int{8000, 12000, 16000, 24000, 48000}}
 	CodecFLAC = Codec{Name: "flac", Container: "flac", MIME: "audio/flac", Suffix: "flac", MaxChannels: 8, BitDepths: []int{16, 24}, Lossless: true}
-	CodecPCM  = Codec{Name: "pcm", Container: "wav", MIME: "audio/wav", Suffix: "wav", MaxChannels: 2, Lossless: true}
+	CodecPCM  = Codec{Name: "pcm", Container: "wav", MIME: "audio/wav", Suffix: "wav", MaxChannels: 2, BitDepths: []int{16}, Lossless: true}
 )
 
 var Codecs = map[CodecName]Codec{}
@@ -178,6 +184,21 @@ func EstimateSize(p Profile, d time.Duration) int64 {
 var ErrNoProfileParts = fmt.Errorf("not enough profile parts")
 
 func parseProfile(profile Profile, in string) (string, []string, error) {
+	name, args, err := renderProfile(profile, in)
+	if err != nil {
+		return "", nil, err
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", nil, fmt.Errorf("find name: %w", err)
+	}
+	return path, args, nil
+}
+
+// renderProfile renders and splits the command without requiring the binary
+// to exist. This is useful for cache keys, which describe the requested
+// command even in environments where a test supplies its own transcoder.
+func renderProfile(profile Profile, in string) (string, []string, error) {
 	templ, err := template.New("profile").Funcs(profileFuncs).Parse(profile.exec)
 	if err != nil {
 		return "", nil, fmt.Errorf("parse profile: %w", err)
@@ -202,12 +223,8 @@ func parseProfile(profile Profile, in string) (string, []string, error) {
 	if len(parts) == 0 {
 		return "", nil, ErrNoProfileParts
 	}
-	name, err := exec.LookPath(parts[0])
-	if err != nil {
-		return "", nil, fmt.Errorf("find name: %w", err)
-	}
 
-	return name, parts[1:], nil
+	return parts[0], parts[1:], nil
 }
 
 type profileData struct {

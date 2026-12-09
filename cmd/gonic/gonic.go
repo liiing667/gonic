@@ -101,6 +101,7 @@ func main() {
 
 	confTranscodeCacheSize := flag.Int("transcode-cache-size", 0, "size of the transcode cache in MB (0 = no limit) (optional)")
 	confTranscodeEjectInterval := flag.Int("transcode-eject-interval", 0, "interval (in minutes) to eject transcode cache (0 = never) (optional)")
+	confTranscodeConcurrency := flag.Int("transcode-concurrency", 2, "number of audio transcodes to run at once (optional)")
 
 	confCoverCacheSize := flag.Int("cover-cache-size", 0, "size of the cover art cache in MB (0 = no limit) (optional)")
 	confCoverEjectInterval := flag.Int("cover-eject-interval", 0, "interval (in minutes) to eject cover art cache (0 = never) (optional)")
@@ -222,7 +223,7 @@ func main() {
 
 	podcast := podcast.New(dbc, *confPodcastPath, tagReader, userAgent)
 	transcodeCache := cache.New(cacheDirAudio, *confTranscodeCacheSize)
-	transcoder := transcode.NewCachingTranscoder(transcode.NewFFmpegTranscoder(), transcodeCache)
+	transcoder := transcode.NewCachingTranscoderWithConcurrency(transcode.NewFFmpegTranscoder(), transcodeCache, *confTranscodeConcurrency)
 
 	lastfmClientSettingsFunc := func() (string, string, string, error) {
 		apiKey, _ := dbc.GetSetting(db.LastFMAPIKey)

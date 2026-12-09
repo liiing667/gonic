@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.senan.xyz/gonic/db"
@@ -106,25 +107,38 @@ func (c *Controller) ServeGetTranscodeStream(w http.ResponseWriter, r *http.Requ
 	}
 
 	client, _ := params.Get("c")
+	offsetSeconds := params.GetOrInt("offset", 0)
+	if offsetSeconds < 0 {
+		return spec.NewError(10, "invalid offset")
+	}
+	offset := time.Second * time.Duration(offsetSeconds)
 
-	if tp.DirectPlay {
+	if tp.DirectPlay && offset == 0 {
 		log.Printf("serving raw file %q for user %q client %q", audio.AudioFilename(), user.Name, client)
 		http.ServeFile(w, r, audio.AbsPath()) //nolint:gosec // path is from db, populated by scanner
 		return nil
 	}
 
-	profile, ok := transcode.DefaultProfiles[tp.Codec]
-	if tp.Profile != "" {
-		profile, ok = transcode.UserProfiles[tp.Profile]
-	}
-	if !ok {
-		return spec.NewError(0, "unsupported profile in transcodeParams")
+	var profile transcode.Profile
+	if tp.DirectPlay {
+		// http.ServeFile can't start at a time offset. Fall back to the
+		// source's own container/codec so a resume still gets the same kind of
+		// stream, starting at the requested position and ending at the end.
+		profile = defaultProfileForAudio(audio)
+	} else {
+		profile, err = profileFromTranscodeParams(tp)
+		if err != nil {
+			return spec.NewError(0, "unsupported profile in transcodeParams: %v", err)
+		}
+		if err := validateTranscodeProfile(profile, tp, audio); err != nil {
+			return spec.NewError(0, "transcodeParams can't be produced: %v", err)
+		}
 	}
 	profile = transcode.WithBitrate(profile, transcode.BitRate(tp.BitRate))
 	profile = transcode.WithChannels(profile, tp.Channels)
 	profile = transcode.WithSampleRate(profile, tp.SampleRate)
 	profile = transcode.WithBitDepth(profile, tp.BitDepth)
-	profile = transcode.WithSeek(profile, time.Second*time.Duration(params.GetOrInt("offset", 0)))
+	profile = transcode.WithSeek(profile, offset)
 
 	w.Header().Set("Content-Type", profile.MIME())
 
@@ -143,12 +157,90 @@ func (c *Controller) ServeGetTranscodeStream(w http.ResponseWriter, r *http.Requ
 
 	log.Printf("transcoding %q to %q at bitrate %d for user %q client %q", audio.AudioFilename(), profile.MIME(), profile.BitRate(), user.Name, client)
 
-	if err := c.transcoder.Transcode(r.Context(), profile, audio.AbsPath(), w); err != nil && !errors.Is(err, transcode.ErrFFmpegKilled) && !errors.Is(err, context.Canceled) {
+	if err := c.transcoder.Transcode(r.Context(), profile, audio.AbsPath(), w); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, transcode.ErrFFmpegKilled) {
+			return nil // the caller stopped the stream; there is nothing to report
+		}
 		return spec.NewError(0, "error transcoding: %v", err)
 	}
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	return nil
+}
+
+func profileFromTranscodeParams(tp transcodeParams) (transcode.Profile, error) {
+	if tp.Codec != "" {
+		if _, ok := transcode.Codecs[tp.Codec]; !ok {
+			return transcode.Profile{}, fmt.Errorf("unknown codec %q", tp.Codec)
+		}
+	}
+
+	var (
+		profile transcode.Profile
+		ok      bool
+	)
+	switch {
+	case tp.Profile != "":
+		profile, ok = transcode.UserProfiles[tp.Profile]
+		if !ok {
+			return transcode.Profile{}, fmt.Errorf("unknown profile %q", tp.Profile)
+		}
+		if tp.Codec != "" && profile.Codec().Name != tp.Codec {
+			return transcode.Profile{}, fmt.Errorf("profile %q is %s, token asked for %s", tp.Profile, profile.Codec().Name, tp.Codec)
+		}
+	case tp.Codec != "":
+		profile, ok = transcode.DefaultProfiles[tp.Codec]
+		if !ok {
+			return transcode.Profile{}, fmt.Errorf("codec %q has no default profile", tp.Codec)
+		}
+	default:
+		return transcode.Profile{}, fmt.Errorf("no codec or profile selected")
+	}
+	return profile, nil
+}
+
+// validateTranscodeProfile rejects a token before any audio bytes are written
+// when the requested format can't actually be produced by the codec. That
+// keeps encoder errors from being confused with a user stop, and means the
+// stream a client receives is the stream it was promised.
+func validateTranscodeProfile(profile transcode.Profile, tp transcodeParams, audio db.AudioFile) error {
+	codec := profile.Codec()
+
+	if tp.BitRate < 0 {
+		return fmt.Errorf("negative bitrate %d", tp.BitRate)
+	}
+	if tp.BitRate > 0 && codec.Lossless {
+		return fmt.Errorf("lossless codec %s can't honor bitrate %d", codec.Name, tp.BitRate)
+	}
+
+	if tp.Channels < 0 {
+		return fmt.Errorf("negative channels %d", tp.Channels)
+	}
+	if tp.Channels > codec.MaxChannels {
+		return fmt.Errorf("codec %s supports at most %d channels, not %d", codec.Name, codec.MaxChannels, tp.Channels)
+	}
+	if tp.Channels == 0 && audio.AudioChannels() > codec.MaxChannels {
+		return fmt.Errorf("source has %d channels but codec %s supports at most %d", audio.AudioChannels(), codec.Name, codec.MaxChannels)
+	}
+
+	if tp.SampleRate < 0 {
+		return fmt.Errorf("negative samplerate %d", tp.SampleRate)
+	}
+	if tp.SampleRate != 0 && len(codec.SampleRates) > 0 && !slices.Contains(codec.SampleRates, tp.SampleRate) {
+		return fmt.Errorf("codec %s can't emit samplerate %d", codec.Name, tp.SampleRate)
+	}
+
+	if tp.BitDepth < 0 {
+		return fmt.Errorf("negative bitdepth %d", tp.BitDepth)
+	}
+	if tp.BitDepth != 0 && len(codec.BitDepths) > 0 && !slices.Contains(codec.BitDepths, tp.BitDepth) {
+		return fmt.Errorf("codec %s can't emit bitdepth %d", codec.Name, tp.BitDepth)
+	}
+	if !codec.Lossless && tp.BitDepth != 0 {
+		return fmt.Errorf("lossy codec %s can't emit bitdepth %d", codec.Name, tp.BitDepth)
+	}
+
 	return nil
 }
 
@@ -240,12 +332,24 @@ func directPlayReason(src spec.StreamDetails, p spec.DirectPlayProfile, maxBitRa
 		return reasonProtocol
 	case len(p.Containers) > 0 && !slices.Contains(p.Containers, src.Container):
 		return reasonContainer
-	case len(p.AudioCodecs) > 0 && !slices.Contains(p.AudioCodecs, src.Codec):
+	case len(p.AudioCodecs) > 0 && !audioCodecAllowed(p.AudioCodecs, src.Codec):
 		return reasonAudioCodec
 	case p.MaxAudioChannels > 0 && src.AudioChannels > p.MaxAudioChannels:
 		return reasonAudioChannels
 	}
 	return limitationReason(src, matching)
+}
+
+func audioCodecAllowed(allowed []string, actual string) bool {
+	for _, codec := range allowed {
+		// PCM in a WAV container is commonly advertised as "pcm" while ffprobe
+		// reports a concrete sample format such as "pcm_s16le". They describe
+		// the same source capability.
+		if codec == actual || (codec != "" && strings.HasPrefix(actual, codec+"_")) {
+			return true
+		}
+	}
+	return false
 }
 
 func computeTranscode(src spec.StreamDetails, p spec.TranscodingProfile, info spec.ClientInfo, formatPrefs map[transcode.CodecName]string) (spec.StreamDetails, transcode.Codec, bool) {

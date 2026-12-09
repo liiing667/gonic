@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/djherbis/times"
@@ -296,7 +297,11 @@ func (c *Controller) ServeStream(w http.ResponseWriter, r *http.Request) *spec.R
 
 	maxBitRate, _ := params.GetInt("maxBitRate")
 	format, _ := params.Get("format")
+	format = strings.ToLower(format)
 	timeOffset, _ := params.GetInt("timeOffset")
+	if timeOffset < 0 {
+		return spec.NewError(10, "invalid timeOffset")
+	}
 	estimateLength := params.GetOrBool("estimateContentLength", false)
 
 	client, _ := params.Get("c")
@@ -307,7 +312,9 @@ func (c *Controller) ServeStream(w http.ResponseWriter, r *http.Request) *spec.R
 		return nil
 	}
 
-	if maxBitRate >= audioFile.AudioBitrate() {
+	directPlay := timeOffset == 0 && sourceMatchesFormat(audioFile, format) &&
+		((format != "" && maxBitRate == 0) || maxBitRate >= audioFile.AudioBitrate())
+	if directPlay {
 		log.Printf("serving raw file %q for user %q client %q, requested max bitrate %d is greater or equal to %d", audioFile.AudioFilename(), user.Name, client, maxBitRate, audioFile.AudioBitrate())
 		http.ServeFile(w, r, file.AbsPath()) //nolint:gosec // path is from db, populated by scanner
 		return nil
@@ -318,9 +325,19 @@ func (c *Controller) ServeStream(w http.ResponseWriter, r *http.Request) *spec.R
 		return spec.NewError(0, "couldn't pick profile: %v", err)
 	}
 	if !ok {
-		log.Printf("serving raw file %q for user %q client %q, no matching profile for format %q", audioFile.AudioFilename(), user.Name, client, format)
-		http.ServeFile(w, r, file.AbsPath()) //nolint:gosec // path is from db, populated by scanner
-		return nil
+		if timeOffset == 0 {
+			log.Printf("serving raw file %q for user %q client %q, no matching profile for format %q", audioFile.AudioFilename(), user.Name, client, format)
+			http.ServeFile(w, r, file.AbsPath()) //nolint:gosec // path is from db, populated by scanner
+			return nil
+		}
+		// A raw ServeFile can't honor a time offset. Pick a profile that keeps
+		// the source's container/codec so resumed playback still starts where
+		// the caller asked instead of silently restarting at zero.
+		profile = defaultProfileForAudio(audioFile)
+		clientChose = false
+	}
+	if maxBitRate > 0 && profile.Codec().Lossless && audioFile.AudioBitrate() > maxBitRate {
+		return spec.NewError(0, "can't produce lossless %s under max bitrate %d", profile.Codec().Name, maxBitRate)
 	}
 
 	// maxBitRate is the target when the client picked the profile, otherwise a cap
@@ -349,7 +366,11 @@ func (c *Controller) ServeStream(w http.ResponseWriter, r *http.Request) *spec.R
 	log.Printf("transcoding %q to %q at bitrate %d for user %q client %q", audioFile.AudioFilename(), profile.MIME(), profile.BitRate(), user.Name, client)
 
 	var out io.Writer = w
-	if estimateLength {
+	// A lossless profile has no bitrate to estimate from. Sending a length in
+	// that case would both truncate the audio and make the pad phase append
+	// silence, so leave the stream chunked and let it end with ffmpeg's own
+	// complete output.
+	if estimateLength && profile.BitRate() > 0 {
 		if rem := audioFile.AudioLength() - timeOffset; rem > 0 {
 			size := transcode.EstimateSize(profile, time.Second*time.Duration(rem))
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
@@ -397,6 +418,44 @@ func (c *Controller) ServeGetAvatar(w http.ResponseWriter, r *http.Request) *spe
 //nolint:gochecknoglobals
 var defaultFormat = transcode.Opus
 
+func profileMatchesFormat(profile transcode.Profile, format string) bool {
+	if format == "" {
+		return true
+	}
+	codec := profile.Codec()
+	return format == profile.Suffix() ||
+		format == codec.Container ||
+		format == string(codec.Name)
+}
+
+func sourceMatchesFormat(audioFile db.AudioFile, format string) bool {
+	if format == "" || format == "raw" {
+		return true
+	}
+	codec := strings.ToLower(audioFile.AudioCodec())
+	container := strings.ToLower(audioFile.AudioContainer())
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(audioFile.AbsPath())), ".")
+	return format == codec || format == container || format == ext ||
+		(codec != "" && strings.HasPrefix(codec, format+"_"))
+}
+
+func defaultProfileForAudio(audioFile db.AudioFile) transcode.Profile {
+	codec := strings.ToLower(audioFile.AudioCodec())
+	container := strings.ToLower(audioFile.AudioContainer())
+	switch {
+	case strings.HasPrefix(codec, "pcm") || container == "wav":
+		return transcode.WAV16le
+	case codec == "flac" || container == "flac":
+		return transcode.FLAC
+	case codec == "mp3" || container == "mp3":
+		return transcode.MP3
+	case codec == "opus" || container == "ogg":
+		return transcode.Opus
+	default:
+		return defaultFormat
+	}
+}
+
 func streamBaseProfile(dbc *db.DB, userID int, client string, format string, maxBitRate int) (transcode.Profile, bool, bool, error) {
 	prefName, prefProfile, err := streamGetTranscodePreference(dbc, userID, client)
 	if err != nil {
@@ -404,7 +463,7 @@ func streamBaseProfile(dbc *db.DB, userID int, client string, format string, max
 	}
 
 	// per-client override wins if it matches the client's format (or no format was requested)
-	if prefName != "" && (format == "" || prefProfile.Suffix() == format) {
+	if prefName != "" && profileMatchesFormat(prefProfile, format) {
 		return prefProfile, false, true, nil
 	}
 
@@ -419,18 +478,22 @@ func streamBaseProfile(dbc *db.DB, userID int, client string, format string, max
 			if !found {
 				return transcode.Profile{}, false, false, fmt.Errorf("unknown transcode user profile %q", fp.Profile)
 			}
-			if p.Suffix() == format {
+			if profileMatchesFormat(p, format) {
 				return p, true, true, nil
 			}
 		}
 
 		// hardcoded fallback for formats the user didn't configure
-		defaults := []transcode.Profile{transcode.Opus, transcode.MP3}
+		defaults := []transcode.Profile{transcode.Opus, transcode.MP3, transcode.FLAC, transcode.WAV16le}
 		for _, p := range defaults {
-			if p.Suffix() == format {
+			if profileMatchesFormat(p, format) {
 				return p, true, true, nil
 			}
 		}
+
+		// Never silently answer a request for one container with a different
+		// one. The caller has to know the stream can't be produced.
+		return transcode.Profile{}, false, false, fmt.Errorf("no transcode profile for requested format %q", format)
 	}
 
 	if maxBitRate > 0 {
